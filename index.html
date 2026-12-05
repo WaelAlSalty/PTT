@@ -146,12 +146,34 @@
 
 <script>
   const MAX_SLOTS = 8;
+  const PEER_CONFIG = {
+    config: {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun2.l.google.com:19302' },
+        {
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        }
+      ],
+      iceTransportPolicy: 'all'
+    }
+  };
+
   let peer = null;
   let localStream = null;
   let currentCall = null;
   let myName = localStorage.getItem('ptt_name') || '';
   let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
   let mySlot = null;
+  let discoverInterval = null;
 
   // Map<peerId, { name: string, conn: DataConnection }>
   const activePeers = new Map();
@@ -199,18 +221,18 @@
       return;
     }
     const id = `${roomCode}-slot-${slot}`;
-    const tempPeer = new Peer(id);
+    const tempPeer = new Peer(id, PEER_CONFIG);
 
     tempPeer.on('open', () => {
       peer = tempPeer;
       mySlot = slot;
       const st = document.getElementById('connStatus');
-      st.textContent = `Online • Grupo: ${roomCode}`;
+      st.textContent = `Online • Grupo: ${roomCode} (Slot ${slot})`;
       st.classList.remove('offline');
       setupPeerListeners();
       discoverPeers();
-      // Varre slots vazios a cada 20s para reduzir ruído no console
-      setInterval(discoverPeers, 20000);
+      clearInterval(discoverInterval);
+      discoverInterval = setInterval(discoverPeers, 8000);
       renderDevices();
     });
 
@@ -219,7 +241,7 @@
         tempPeer.destroy();
         claimSlot(slot + 1);
       } else if (err.type === 'peer-unavailable') {
-        // Esperado ao testar slots livres; não polui o estado
+        // Slot livre; ignorado para não poluir o console
       } else {
         console.warn('Peer warning:', err.type);
       }
@@ -233,11 +255,22 @@
     });
 
     conn.on('data', (data) => {
-      if (!data || data.type !== 'hello') return;
-      const existing = activePeers.get(data.id);
-      if (!existing || existing.name !== data.name) {
-        activePeers.set(data.id, { name: data.name, conn });
-        renderDevices();
+      if (!data) return;
+      if (data.type === 'hello') {
+        const existing = activePeers.get(data.id);
+        if (!existing || existing.name !== data.name) {
+          activePeers.set(data.id, { name: data.name, conn });
+          renderDevices();
+        }
+        if (conn.open) {
+          conn.send({ type: 'hello-ack', name: myName, id: peer.id });
+        }
+      } else if (data.type === 'hello-ack') {
+        const existing = activePeers.get(data.id);
+        if (!existing || existing.name !== data.name) {
+          activePeers.set(data.id, { name: data.name, conn });
+          renderDevices();
+        }
       }
     });
 
@@ -250,7 +283,7 @@
 
     conn.on('error', () => {
       pendingConns.delete(conn.peer);
-      conn.close();
+      try { conn.close(); } catch {}
     });
   }
 
@@ -285,7 +318,7 @@
   }
 
   function discoverPeers() {
-    if (!peer || peer.disconnected) return;
+    if (!peer || peer.disconnected || peer.destroyed) return;
     for (let i = 1; i <= MAX_SLOTS; i++) {
       if (i === mySlot) continue;
       const targetId = `${roomCode}-slot-${i}`;
@@ -295,8 +328,7 @@
       const conn = peer.connect(targetId, { reliable: true });
       bindDataConnection(conn);
 
-      // Limpa tentativa pendente caso o slot esteja vazio
-      setTimeout(() => pendingConns.delete(targetId), 4000);
+      setTimeout(() => pendingConns.delete(targetId), 9000);
     }
   }
 
