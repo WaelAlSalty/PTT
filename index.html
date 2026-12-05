@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Rádio PTT Direto</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <style>
     :root {
       --bg: #0f172a;
@@ -130,7 +131,7 @@
 
   <div id="setup">
     <label style="font-weight:700;">Nome deste aparelho:</label>
-    <input id="nameInput" placeholder="Ex: Balcão, Casa, Nordeste..." maxlength="18" />
+    <input id="nameInput" placeholder="Ex: Balcão, Casa, Notebook..." maxlength="18" />
     <label style="font-weight:700;">Código do grupo (igual em todos):</label>
     <input id="roomInput" placeholder="Ex: equipe123" value="grupo-ptt-01" maxlength="20" />
     <button class="primary-btn" onclick="startRadio()">ATIVAR RÁDIO</button>
@@ -141,23 +142,20 @@
     <div id="devicesGrid" class="grid"></div>
   </div>
 
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
 <script>
-  // Coloque aqui o endereço WSS do seu servidor Node (ex: wss://ptt.seudominio.com.br)
-  const WS_URL = 'wss://SEU-SERVIDOR-WSS-AQUI';
-
-  let ws = null;
-  let audioCtx = null;
-  let micStream = null;
-  let mediaRecorder = null;
-  let isTalking = false;
-  let activeTargetId = null;
-  let activeTargetName = null;
-  let reconnectTimer = null;
-  let pingTimer = null;
-
+  const MAX_SLOTS = 8;
+  let peer = null;
+  let localStream = null;
+  let currentCall = null;
   let myName = localStorage.getItem('ptt_name') || '';
   let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
-  let peersList = [];
+  let mySlot = null;
+
+  // Map<peerId, { name: string, conn: DataConnection }>
+  const activePeers = new Map();
+  const pendingConns = new Set();
 
   if (myName) {
     document.getElementById('nameInput').value = myName;
@@ -169,39 +167,17 @@
     location.reload();
   }
 
-  async function initAudio() {
-    if (!audioCtx) {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new Ctx();
-    }
-    if (audioCtx.state === 'suspended') {
-      await audioCtx.resume();
-    }
-    if (!micStream) {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        },
-        video: false
-      });
-    }
-  }
-
   async function startRadio() {
     myName = document.getElementById('nameInput').value.trim();
     roomCode = document.getElementById('roomInput').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
     if (!myName || !roomCode) return alert('Preencha o nome e o código do grupo.');
-    if (WS_URL.includes('SEU-SERVIDOR-WSS-AQUI')) {
-      return alert('Configure WS_URL com o endereço wss:// do seu servidor.');
-    }
 
     localStorage.setItem('ptt_name', myName);
     localStorage.setItem('ptt_room', roomCode);
 
     try {
-      await initAudio();
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      localStream.getAudioTracks().forEach(t => t.enabled = false);
     } catch (err) {
       return alert('Permita o acesso ao microfone e abra via HTTPS.');
     }
@@ -211,210 +187,175 @@
     document.getElementById('resetBtn').classList.remove('hidden');
     document.getElementById('myNameDisplay').textContent = `Você: ${myName}`;
 
-    connectWS();
+    const audioEl = document.getElementById('remoteAudio');
+    audioEl.play().catch(() => {});
+
+    claimSlot(1);
   }
 
-  function connectWS() {
-    clearTimeout(reconnectTimer);
-    clearInterval(pingTimer);
+  function claimSlot(slot) {
+    if (slot > MAX_SLOTS) {
+      document.getElementById('connStatus').textContent = 'Grupo lotado (máx 8)';
+      return;
+    }
+    const id = `${roomCode}-slot-${slot}`;
+    const tempPeer = new Peer(id);
 
-    const st = document.getElementById('connStatus');
-    st.textContent = 'Conectando...';
-    st.classList.add('offline');
-
-    ws = new WebSocket(WS_URL);
-    ws.binaryType = 'arraybuffer';
-
-    ws.onopen = () => {
+    tempPeer.on('open', () => {
+      peer = tempPeer;
+      mySlot = slot;
+      const st = document.getElementById('connStatus');
       st.textContent = `Online • Grupo: ${roomCode}`;
       st.classList.remove('offline');
-      ws.send(JSON.stringify({ type: 'join', name: myName, room: roomCode }));
+      setupPeerListeners();
+      discoverPeers();
+      // Varre slots vazios a cada 20s para reduzir ruído no console
+      setInterval(discoverPeers, 20000);
+      renderDevices();
+    });
 
-      pingTimer = setInterval(() => {
-        if (ws && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 15000);
-    };
-
-    ws.onmessage = async (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        handleIncomingAudio(event.data);
-        return;
+    tempPeer.on('error', (err) => {
+      if (err.type === 'unavailable-id') {
+        tempPeer.destroy();
+        claimSlot(slot + 1);
+      } else if (err.type === 'peer-unavailable') {
+        // Esperado ao testar slots livres; não polui o estado
+      } else {
+        console.warn('Peer warning:', err.type);
       }
-
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (msg.type === 'peers') {
-        peersList = Array.isArray(msg.peers) ? msg.peers : [];
-        renderDevices();
-      }
-    };
-
-    ws.onclose = () => {
-      st.textContent = 'Reconectando...';
-      st.classList.add('offline');
-      reconnectTimer = setTimeout(connectWS, 2000);
-    };
-
-    ws.onerror = () => {
-      ws.close();
-    };
+    });
   }
 
-  let incomingClearTimer = null;
-  let lastIncomingId = null;
+  function bindDataConnection(conn) {
+    conn.on('open', () => {
+      pendingConns.delete(conn.peer);
+      conn.send({ type: 'hello', name: myName, id: peer.id });
+    });
 
-  async function handleIncomingAudio(buffer) {
-    const view = new Uint8Array(buffer);
-    if (view.length < 4) return;
-
-    const senderIdLen = view[0];
-    if (view.length < 1 + senderIdLen + 1) return;
-    const senderId = new TextDecoder().decode(view.subarray(1, 1 + senderIdLen));
-
-    const senderNameLen = view[1 + senderIdLen];
-    const nameStart = 1 + senderIdLen + 1;
-    const nameEnd = nameStart + senderNameLen;
-    if (view.length <= nameEnd) return;
-    const senderName = new TextDecoder().decode(view.subarray(nameStart, nameEnd));
-
-    const audioBytes = view.subarray(nameEnd);
-    if (audioBytes.byteLength === 0) return;
-
-    if (audioCtx && audioCtx.state === 'suspended') {
-      await audioCtx.resume().catch(() => {});
-    }
-
-    try {
-      const blob = new Blob([audioBytes], { type: 'audio/webm;codecs=opus' });
-      const arrayBuf = await blob.arrayBuffer();
-      const decoded = await audioCtx.decodeAudioData(arrayBuf);
-      const src = audioCtx.createBufferSource();
-      src.buffer = decoded;
-      src.connect(audioCtx.destination);
-      src.start();
-    } catch {
-      // Alguns navegadores exigem bloco completo; ignora fragmento isolado sem quebrar
-    }
-
-    if (lastIncomingId && lastIncomingId !== senderId) {
-      highlightDevice(lastIncomingId, 'receiving', false);
-    }
-    lastIncomingId = senderId;
-    highlightDevice(senderId, 'receiving', true);
-    setBanner(`🔊 ${senderName} falando...`, 'incoming');
-
-    clearTimeout(incomingClearTimer);
-    incomingClearTimer = setTimeout(() => {
-      highlightDevice(senderId, 'receiving', false);
-      if (!isTalking) {
-        setBanner('Segure um dispositivo para falar', '');
+    conn.on('data', (data) => {
+      if (!data || data.type !== 'hello') return;
+      const existing = activePeers.get(data.id);
+      if (!existing || existing.name !== data.name) {
+        activePeers.set(data.id, { name: data.name, conn });
+        renderDevices();
       }
-    }, 900);
+    });
+
+    conn.on('close', () => {
+      pendingConns.delete(conn.peer);
+      if (activePeers.delete(conn.peer)) {
+        renderDevices();
+      }
+    });
+
+    conn.on('error', () => {
+      pendingConns.delete(conn.peer);
+      conn.close();
+    });
+  }
+
+  function setupPeerListeners() {
+    peer.on('connection', (conn) => {
+      bindDataConnection(conn);
+    });
+
+    peer.on('call', (call) => {
+      call.answer();
+      const callerInfo = activePeers.get(call.peer);
+      const callerName = callerInfo ? callerInfo.name : 'Alguém';
+      setBanner(`🔊 ${callerName} falando...`, 'incoming');
+      highlightDevice(call.peer, 'receiving', true);
+
+      call.on('stream', (remoteStream) => {
+        const audioEl = document.getElementById('remoteAudio');
+        audioEl.srcObject = remoteStream;
+        audioEl.play().catch(() => {});
+      });
+
+      call.on('close', () => {
+        setBanner('Segure um dispositivo para falar', '');
+        highlightDevice(call.peer, 'receiving', false);
+      });
+
+      call.on('error', () => {
+        setBanner('Segure um dispositivo para falar', '');
+        highlightDevice(call.peer, 'receiving', false);
+      });
+    });
+  }
+
+  function discoverPeers() {
+    if (!peer || peer.disconnected) return;
+    for (let i = 1; i <= MAX_SLOTS; i++) {
+      if (i === mySlot) continue;
+      const targetId = `${roomCode}-slot-${i}`;
+      if (activePeers.has(targetId) || pendingConns.has(targetId)) continue;
+
+      pendingConns.add(targetId);
+      const conn = peer.connect(targetId, { reliable: true });
+      bindDataConnection(conn);
+
+      // Limpa tentativa pendente caso o slot esteja vazio
+      setTimeout(() => pendingConns.delete(targetId), 4000);
+    }
   }
 
   function renderDevices() {
     const grid = document.getElementById('devicesGrid');
     grid.innerHTML = '';
 
-    if (peersList.length === 0) {
+    if (activePeers.size === 0) {
       grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:#94a3b8;padding:30px;">
         Aguardando outros aparelhos entrarem no grupo <b>${roomCode}</b>...
       </div>`;
       return;
     }
 
-    peersList.forEach((p) => {
+    activePeers.forEach((info, id) => {
       const btn = document.createElement('button');
       btn.className = 'device-btn';
-      btn.id = `btn-${p.id}`;
+      btn.id = `btn-${id}`;
       btn.innerHTML = `
         <span class="icon">📱</span>
-        <span>${p.name}</span>
+        <span>${info.name}</span>
         <span class="hint">Segure p/ falar</span>
       `;
 
-      btn.addEventListener('pointerdown', (e) => {
+      const startTalk = (e) => {
         e.preventDefault();
-        startTalking(p.id, p.name, btn);
-      });
-
-      const stop = (e) => {
+        talkTo(id, info.name, btn);
+      };
+      const stopTalk = (e) => {
         e.preventDefault();
-        if (isTalking && activeTargetId === p.id) {
-          stopTalking(btn);
-        }
+        endTalk(btn);
       };
 
-      btn.addEventListener('pointerup', stop);
-      btn.addEventListener('pointerleave', stop);
-      btn.addEventListener('pointercancel', stop);
+      btn.addEventListener('pointerdown', startTalk);
+      btn.addEventListener('pointerup', stopTalk);
+      btn.addEventListener('pointerleave', stopTalk);
+      btn.addEventListener('pointercancel', stopTalk);
 
       grid.appendChild(btn);
     });
   }
 
-  function buildAudioPacket(targetId, chunkBuffer) {
-    const enc = new TextEncoder();
-    const targetBytes = enc.encode(targetId);
-    const chunkBytes = new Uint8Array(chunkBuffer);
-    const packet = new Uint8Array(1 + targetBytes.length + chunkBytes.length);
-    packet[0] = targetBytes.length;
-    packet.set(targetBytes, 1);
-    packet.set(chunkBytes, 1 + targetBytes.length);
-    return packet.buffer;
-  }
-
-  function startTalking(targetId, targetName, btn) {
-    if (!ws || ws.readyState !== 1 || !micStream || isTalking) return;
-
-    isTalking = true;
-    activeTargetId = targetId;
-    activeTargetName = targetName;
+  function talkTo(targetId, targetName, btn) {
+    if (currentCall) return;
+    localStream.getAudioTracks().forEach(t => t.enabled = true);
+    currentCall = peer.call(targetId, localStream);
     btn.classList.add('talking');
     setBanner(`🎙️ Falando com ${targetName}...`, 'active');
     if (navigator.vibrate) navigator.vibrate(40);
-
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : '';
-
-    mediaRecorder = mimeType
-      ? new MediaRecorder(micStream, { mimeType })
-      : new MediaRecorder(micStream);
-
-    mediaRecorder.ondataavailable = async (ev) => {
-      if (!ev.data || ev.data.size === 0 || !isTalking) return;
-      if (!ws || ws.readyState !== 1) return;
-      const buf = await ev.data.arrayBuffer();
-      ws.send(buildAudioPacket(activeTargetId, buf));
-    };
-
-    // Envia blocos curtos de áudio para reduzir atraso
-    mediaRecorder.start(250);
   }
 
-  function stopTalking(btn) {
-    if (!isTalking) return;
-    isTalking = false;
-    activeTargetId = null;
-    activeTargetName = null;
-
-    if (btn) btn.classList.remove('talking');
-    setBanner('Segure um dispositivo para falar', '');
-
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-      try {
-        mediaRecorder.stop();
-      } catch {}
+  function endTalk(btn) {
+    localStream.getAudioTracks().forEach(t => t.enabled = false);
+    if (currentCall) {
+      currentCall.close();
+      currentCall = null;
     }
-    mediaRecorder = null;
+    btn.classList.remove('talking');
+    setBanner('Segure um dispositivo para falar', '');
   }
 
   function setBanner(text, cls) {
