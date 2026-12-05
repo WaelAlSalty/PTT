@@ -3,372 +3,501 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Rádio PTT Direto</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <title>Rádio PTT MQTT</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <style>
-    :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --accent: #22c55e;
-      --talking: #ef4444;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-    }
-    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; user-select: none; -webkit-user-select: none; }
     body {
-      margin: 0;
-      font-family: system-ui, -apple-system, sans-serif;
-      background: var(--bg);
-      color: var(--text);
+      background: #121212;
+      color: #f8fafc;
+      min-height: 100vh;
       display: flex;
       flex-direction: column;
-      min-height: 100vh;
-      padding: 16px;
+      padding: 12px;
+      gap: 12px;
     }
     header {
+      background: #1e1e1e;
+      padding: 12px 16px;
+      border-radius: 14px;
       display: flex;
       justify-content: space-between;
       align-items: center;
-      background: var(--card);
-      padding: 12px 16px;
-      border-radius: 14px;
-      margin-bottom: 16px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.35);
     }
-    .status { font-size: 13px; color: var(--accent); font-weight: 600; }
-    .status.offline { color: #f59e0b; }
+    .title { font-weight: 800; font-size: 16px; color: #ff6b6b; }
+    .status { font-size: 12px; color: #f59e0b; font-weight: 700; margin-top: 2px; }
+    .status.online { color: #22c55e; }
     .btn-small {
-      background: #334155;
-      color: var(--text);
-      border: none;
+      background: #2e2e2e;
+      color: #fff;
+      border: 1px solid #444;
       padding: 8px 12px;
       border-radius: 8px;
-      font-size: 13px;
+      font-size: 12px;
+      font-weight: 700;
       cursor: pointer;
     }
-    #setup {
-      background: var(--card);
-      padding: 20px;
+    #login-box {
+      background: #1e1e1e;
+      padding: 24px;
       border-radius: 16px;
+      max-width: 420px;
+      width: 100%;
+      margin: auto;
       display: flex;
       flex-direction: column;
       gap: 12px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
+    #login-box h2 { color: #ff6b6b; font-size: 20px; text-align: center; }
+    label { font-size: 12px; font-weight: 700; color: #cbd5e1; }
     input {
+      width: 100%;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid #3f3f46;
+      background: #2a2a2a;
+      color: #fff;
+      font-size: 15px;
+      outline: none;
+    }
+    input:focus { border-color: #ff6b6b; }
+    .btn-enter {
+      background: #22c55e;
+      color: #052e16;
+      border: none;
       padding: 14px;
       border-radius: 10px;
-      border: 1px solid #334155;
-      background: #0f172a;
-      color: #fff;
-      font-size: 16px;
-    }
-    .primary-btn {
-      background: var(--accent);
-      color: #052e16;
+      font-size: 15px;
       font-weight: 800;
-      border: none;
-      padding: 16px;
-      border-radius: 12px;
-      font-size: 16px;
       cursor: pointer;
+      margin-top: 4px;
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-      gap: 14px;
+    #radio-screen {
+      display: none;
+      flex-direction: column;
+      gap: 12px;
       flex: 1;
     }
-    .device-btn {
-      background: var(--card);
-      border: 2px solid #334155;
-      border-radius: 20px;
-      padding: 24px 12px;
+    #banner {
+      background: #1e1e1e;
+      border: 2px solid #2e2e2e;
+      padding: 12px;
+      border-radius: 12px;
+      text-align: center;
+      font-weight: 700;
+      font-size: 14px;
+      color: #cbd5e1;
+    }
+    #banner.talking { background: #dc2626; border-color: #fca5a5; color: #fff; }
+    #banner.receiving { background: #14532d; border-color: #22c55e; color: #fff; }
+    #devices-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+      gap: 12px;
+      align-content: start;
+    }
+    .device-card {
+      background: #1e1e1e;
+      border: 2px solid #333;
+      border-radius: 18px;
+      padding: 22px 12px;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 10px;
-      color: var(--text);
-      font-size: 17px;
+      gap: 8px;
+      color: #fff;
       font-weight: 700;
+      font-size: 16px;
       touch-action: none;
       cursor: pointer;
       transition: transform 0.08s, background 0.15s, border-color 0.15s;
     }
-    .device-btn:active, .device-btn.talking {
-      background: var(--talking);
+    .device-card:active, .device-card.talking {
+      background: #dc2626;
       border-color: #fca5a5;
       transform: scale(0.96);
     }
-    .device-btn.receiving {
-      background: #14532d;
-      border-color: var(--accent);
+    .device-card.receiving {
+      background: #166534;
+      border-color: #4ade80;
     }
-    .icon { font-size: 38px; }
-    .hint { font-size: 12px; color: var(--muted); font-weight: 400; }
-    .hidden { display: none !important; }
-    #banner {
-      text-align: center;
-      padding: 10px;
-      border-radius: 10px;
-      margin-bottom: 12px;
-      font-weight: 700;
-      background: #1e293b;
-      color: var(--muted);
-    }
-    #banner.active { background: var(--talking); color: #fff; }
-    #banner.incoming { background: var(--accent); color: #052e16; }
+    .icon { font-size: 36px; }
+    .sub { font-size: 11px; color: #94a3b8; font-weight: 500; }
+    .empty { grid-column: 1 / -1; text-align: center; color: #94a3b8; padding: 36px 12px; font-size: 14px; }
   </style>
 </head>
 <body>
 
   <header>
     <div>
-      <div id="myNameDisplay" style="font-weight:700;">Rádio PTT</div>
-      <div id="connStatus" class="status offline">Desconectado</div>
+      <div class="title" id="header-title">📻 RÁDIO PTT MQTT</div>
+      <div class="status" id="status-text">Desconectado</div>
     </div>
-    <button id="resetBtn" class="btn-small hidden" onclick="resetProfile()">Trocar Nome</button>
+    <button class="btn-small" id="btn-leave" style="display:none;" onclick="leaveRoom()">Sair da Sala</button>
   </header>
 
-  <div id="setup">
-    <label style="font-weight:700;">Nome deste aparelho:</label>
-    <input id="nameInput" placeholder="Ex: Balcão, Casa, Notebook..." maxlength="18" />
-    <label style="font-weight:700;">Código do grupo (igual em todos):</label>
-    <input id="roomInput" placeholder="Ex: equipe123" value="grupo-ptt-01" maxlength="20" />
-    <button class="primary-btn" onclick="startRadio()">ATIVAR RÁDIO</button>
+  <div id="login-box">
+    <h2>📻 Rádio PTT Direto</h2>
+    <div>
+      <label>Seu Nome / Aparelho</label>
+      <input type="text" id="input-name" placeholder="Ex: Notebook, Celular, Casa..." maxlength="20" />
+    </div>
+    <div>
+      <label>Nome da Sala (igual em todos)</label>
+      <input type="text" id="input-room" placeholder="Ex: sala-ptt-01" value="sala-ptt-01" maxlength="30" />
+    </div>
+    <button class="btn-enter" onclick="enterRadio()">ENTRAR NO RÁDIO</button>
   </div>
 
-  <div id="radioArea" class="hidden">
-    <div id="banner">Segure um dispositivo para falar</div>
-    <div id="devicesGrid" class="grid"></div>
+  <div id="radio-screen">
+    <div id="banner">Segure um aparelho para falar</div>
+    <div id="devices-grid"></div>
   </div>
-
-  <audio id="remoteAudio" autoplay playsinline></audio>
 
 <script>
-  const MAX_SLOTS = 8;
-  let peer = null;
-  let localStream = null;
-  let currentCall = null;
-  let myName = localStorage.getItem('ptt_name') || '';
-  let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
-  let mySlot = null;
+  const MQTT_BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+  const myClientId = 'ptt_user_' + Math.random().toString(16).substr(2, 10);
 
-  // Map<peerId, { name: string, conn: DataConnection }>
-  const activePeers = new Map();
-  const pendingConns = new Set();
+  let mqttClient = null;
+  let baseTopic = '';
+  let username = '';
+  let roomName = '';
 
-  if (myName) {
-    document.getElementById('nameInput').value = myName;
-    document.getElementById('roomInput').value = roomCode;
+  // Map<clientId, { name: string, lastSeen: number }>
+  const onlinePeers = new Map();
+  let heartbeatTimer = null;
+  let cleanupTimer = null;
+
+  let audioCtx = null;
+  let micStream = null;
+  let mediaRecorder = null;
+  let isTalking = false;
+  let currentTargetId = null;
+  let currentTargetName = null;
+  let receiveResetTimer = null;
+
+  window.addEventListener('DOMContentLoaded', () => {
+    const savedName = localStorage.getItem('ptt_mqtt_name');
+    const savedRoom = localStorage.getItem('ptt_mqtt_room');
+    if (savedName) document.getElementById('input-name').value = savedName;
+    if (savedRoom) document.getElementById('input-room').value = savedRoom;
+  });
+
+  async function ensureAudioReady() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+    if (!micStream) {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        },
+        video: false
+      });
+    }
   }
 
-  function resetProfile() {
-    localStorage.removeItem('ptt_name');
+  async function enterRadio() {
+    username = document.getElementById('input-name').value.trim();
+    roomName = document.getElementById('input-room').value.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '');
+
+    if (!username || !roomName) {
+      alert('Preencha seu nome e o nome da sala.');
+      return;
+    }
+
+    try {
+      await ensureAudioReady();
+    } catch (err) {
+      alert('Permita o acesso ao microfone e verifique se a página está em HTTPS.');
+      return;
+    }
+
+    localStorage.setItem('ptt_mqtt_name', username);
+    localStorage.setItem('ptt_mqtt_room', roomName);
+
+    document.getElementById('login-box').style.display = 'none';
+    document.getElementById('radio-screen').style.display = 'flex';
+    document.getElementById('btn-leave').style.display = 'inline-block';
+    document.getElementById('header-title').textContent = `📻 ${username} • Sala: ${roomName}`;
+
+    connectMqtt();
+  }
+
+  function leaveRoom() {
+    if (mqttClient) {
+      try {
+        mqttClient.publish(baseTopic + '/presence', JSON.stringify({
+          id: myClientId,
+          name: username,
+          status: 'offline'
+        }));
+        mqttClient.end(true);
+      } catch {}
+      mqttClient = null;
+    }
+    clearInterval(heartbeatTimer);
+    clearInterval(cleanupTimer);
+    onlinePeers.clear();
     location.reload();
   }
 
-  async function startRadio() {
-    myName = document.getElementById('nameInput').value.trim();
-    roomCode = document.getElementById('roomInput').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
-    if (!myName || !roomCode) return alert('Preencha o nome e o código do grupo.');
-
-    localStorage.setItem('ptt_name', myName);
-    localStorage.setItem('ptt_room', roomCode);
-
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      localStream.getAudioTracks().forEach(t => t.enabled = false);
-    } catch (err) {
-      return alert('Permita o acesso ao microfone e abra via HTTPS.');
-    }
-
-    document.getElementById('setup').classList.add('hidden');
-    document.getElementById('radioArea').classList.remove('hidden');
-    document.getElementById('resetBtn').classList.remove('hidden');
-    document.getElementById('myNameDisplay').textContent = `Você: ${myName}`;
-
-    const audioEl = document.getElementById('remoteAudio');
-    audioEl.play().catch(() => {});
-
-    claimSlot(1);
+  function setStatus(text, isOnline) {
+    const el = document.getElementById('status-text');
+    el.textContent = text;
+    el.classList.toggle('online', !!isOnline);
   }
 
-  function claimSlot(slot) {
-    if (slot > MAX_SLOTS) {
-      document.getElementById('connStatus').textContent = 'Grupo lotado (máx 8)';
+  function connectMqtt() {
+    baseTopic = 'ptt_mqtt_free_2026/' + roomName;
+    setStatus('Conectando ao broker...', false);
+
+    mqttClient = mqtt.connect(MQTT_BROKER, {
+      protocolVersion: 4,
+      clientId: myClientId,
+      clean: true,
+      reconnectPeriod: 2000
+    });
+
+    mqttClient.on('connect', () => {
+      setStatus(`Online • Sala: ${roomName}`, true);
+      mqttClient.subscribe(baseTopic + '/presence');
+      mqttClient.subscribe(baseTopic + '/audio');
+
+      announcePresence('online');
+      clearInterval(heartbeatTimer);
+      clearInterval(cleanupTimer);
+
+      heartbeatTimer = setInterval(() => announcePresence('online'), 4000);
+      cleanupTimer = setInterval(pruneOfflinePeers, 3000);
+    });
+
+    mqttClient.on('reconnect', () => {
+      setStatus('Reconectando...', false);
+    });
+
+    mqttClient.on('offline', () => {
+      setStatus('Sem conexão com o broker', false);
+    });
+
+    mqttClient.on('message', (topic, message) => {
+      if (topic === baseTopic + '/presence') {
+        handlePresenceMessage(message.toString());
+      } else if (topic === baseTopic + '/audio') {
+        handleAudioMessage(message.toString());
+      }
+    });
+  }
+
+  function announcePresence(status) {
+    if (!mqttClient || !mqttClient.connected) return;
+    mqttClient.publish(baseTopic + '/presence', JSON.stringify({
+      id: myClientId,
+      name: username,
+      status
+    }));
+  }
+
+  function handlePresenceMessage(raw) {
+    let data;
+    try { data = JSON.parse(raw); } catch { return; }
+    if (!data || !data.id || data.id === myClientId) return;
+
+    if (data.status === 'offline') {
+      if (onlinePeers.delete(data.id)) {
+        renderPeers();
+      }
       return;
     }
-    const id = `${roomCode}-slot-${slot}`;
-    const tempPeer = new Peer(id);
 
-    tempPeer.on('open', () => {
-      peer = tempPeer;
-      mySlot = slot;
-      const st = document.getElementById('connStatus');
-      st.textContent = `Online • Grupo: ${roomCode}`;
-      st.classList.remove('offline');
-      setupPeerListeners();
-      discoverPeers();
-      // Varre slots vazios a cada 20s para reduzir ruído no console
-      setInterval(discoverPeers, 20000);
-      renderDevices();
+    const hadPeer = onlinePeers.has(data.id);
+    const prevName = hadPeer ? onlinePeers.get(data.id).name : null;
+    onlinePeers.set(data.id, {
+      name: data.name || 'Aparelho',
+      lastSeen: Date.now()
     });
 
-    tempPeer.on('error', (err) => {
-      if (err.type === 'unavailable-id') {
-        tempPeer.destroy();
-        claimSlot(slot + 1);
-      } else if (err.type === 'peer-unavailable') {
-        // Esperado ao testar slots livres; não polui o estado
-      } else {
-        console.warn('Peer warning:', err.type);
-      }
-    });
-  }
-
-  function bindDataConnection(conn) {
-    conn.on('open', () => {
-      pendingConns.delete(conn.peer);
-      conn.send({ type: 'hello', name: myName, id: peer.id });
-    });
-
-    conn.on('data', (data) => {
-      if (!data || data.type !== 'hello') return;
-      const existing = activePeers.get(data.id);
-      if (!existing || existing.name !== data.name) {
-        activePeers.set(data.id, { name: data.name, conn });
-        renderDevices();
-      }
-    });
-
-    conn.on('close', () => {
-      pendingConns.delete(conn.peer);
-      if (activePeers.delete(conn.peer)) {
-        renderDevices();
-      }
-    });
-
-    conn.on('error', () => {
-      pendingConns.delete(conn.peer);
-      conn.close();
-    });
-  }
-
-  function setupPeerListeners() {
-    peer.on('connection', (conn) => {
-      bindDataConnection(conn);
-    });
-
-    peer.on('call', (call) => {
-      call.answer();
-      const callerInfo = activePeers.get(call.peer);
-      const callerName = callerInfo ? callerInfo.name : 'Alguém';
-      setBanner(`🔊 ${callerName} falando...`, 'incoming');
-      highlightDevice(call.peer, 'receiving', true);
-
-      call.on('stream', (remoteStream) => {
-        const audioEl = document.getElementById('remoteAudio');
-        audioEl.srcObject = remoteStream;
-        audioEl.play().catch(() => {});
-      });
-
-      call.on('close', () => {
-        setBanner('Segure um dispositivo para falar', '');
-        highlightDevice(call.peer, 'receiving', false);
-      });
-
-      call.on('error', () => {
-        setBanner('Segure um dispositivo para falar', '');
-        highlightDevice(call.peer, 'receiving', false);
-      });
-    });
-  }
-
-  function discoverPeers() {
-    if (!peer || peer.disconnected) return;
-    for (let i = 1; i <= MAX_SLOTS; i++) {
-      if (i === mySlot) continue;
-      const targetId = `${roomCode}-slot-${i}`;
-      if (activePeers.has(targetId) || pendingConns.has(targetId)) continue;
-
-      pendingConns.add(targetId);
-      const conn = peer.connect(targetId, { reliable: true });
-      bindDataConnection(conn);
-
-      // Limpa tentativa pendente caso o slot esteja vazio
-      setTimeout(() => pendingConns.delete(targetId), 4000);
+    if (!hadPeer || prevName !== data.name) {
+      renderPeers();
     }
   }
 
-  function renderDevices() {
-    const grid = document.getElementById('devicesGrid');
+  function pruneOfflinePeers() {
+    const now = Date.now();
+    let changed = false;
+    for (const [id, info] of onlinePeers.entries()) {
+      if (now - info.lastSeen > 11000) {
+        onlinePeers.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderPeers();
+    }
+  }
+
+  function renderPeers() {
+    const grid = document.getElementById('devices-grid');
     grid.innerHTML = '';
 
-    if (activePeers.size === 0) {
-      grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:#94a3b8;padding:30px;">
-        Aguardando outros aparelhos entrarem no grupo <b>${roomCode}</b>...
-      </div>`;
+    if (onlinePeers.size === 0) {
+      grid.innerHTML = `<div class="empty">Aguardando outros celulares ou notebooks entrarem na sala <b>${roomName}</b>...</div>`;
       return;
     }
 
-    activePeers.forEach((info, id) => {
-      const btn = document.createElement('button');
-      btn.className = 'device-btn';
-      btn.id = `btn-${id}`;
-      btn.innerHTML = `
+    onlinePeers.forEach((info, id) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'device-card';
+      card.id = 'peer-' + id;
+      card.innerHTML = `
         <span class="icon">📱</span>
-        <span>${info.name}</span>
-        <span class="hint">Segure p/ falar</span>
+        <span>${escapeHtml(info.name)}</span>
+        <span class="sub">Segure para falar</span>
       `;
 
-      const startTalk = (e) => {
+      card.addEventListener('pointerdown', (e) => {
         e.preventDefault();
-        talkTo(id, info.name, btn);
-      };
-      const stopTalk = (e) => {
+        startTalking(id, info.name, card);
+      });
+
+      const stopHandler = (e) => {
         e.preventDefault();
-        endTalk(btn);
+        if (isTalking && currentTargetId === id) {
+          stopTalking(card);
+        }
       };
 
-      btn.addEventListener('pointerdown', startTalk);
-      btn.addEventListener('pointerup', stopTalk);
-      btn.addEventListener('pointerleave', stopTalk);
-      btn.addEventListener('pointercancel', stopTalk);
+      card.addEventListener('pointerup', stopHandler);
+      card.addEventListener('pointerleave', stopHandler);
+      card.addEventListener('pointercancel', stopHandler);
 
-      grid.appendChild(btn);
+      grid.appendChild(card);
     });
   }
 
-  function talkTo(targetId, targetName, btn) {
-    if (currentCall) return;
-    localStream.getAudioTracks().forEach(t => t.enabled = true);
-    currentCall = peer.call(targetId, localStream);
-    btn.classList.add('talking');
-    setBanner(`🎙️ Falando com ${targetName}...`, 'active');
-    if (navigator.vibrate) navigator.vibrate(40);
+  function startTalking(targetId, targetName, cardEl) {
+    if (!mqttClient || !mqttClient.connected || !micStream || isTalking) return;
+
+    isTalking = true;
+    currentTargetId = targetId;
+    currentTargetName = targetName;
+    cardEl.classList.add('talking');
+    setBanner(`🎙️ Falando com ${targetName}...`, 'talking');
+    if (navigator.vibrate) navigator.vibrate(35);
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : '';
+
+    mediaRecorder = mimeType
+      ? new MediaRecorder(micStream, { mimeType })
+      : new MediaRecorder(micStream);
+
+    mediaRecorder.ondataavailable = (ev) => {
+      if (!ev.data || ev.data.size === 0 || !isTalking) return;
+      if (!mqttClient || !mqttClient.connected) return;
+
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const base64 = String(reader.result || '').split(',')[1];
+        if (!base64 || !isTalking) return;
+        mqttClient.publish(baseTopic + '/audio', JSON.stringify({
+          fromId: myClientId,
+          fromName: username,
+          toId: currentTargetId,
+          audioBase64: base64
+        }));
+      };
+      reader.readAsDataURL(ev.data);
+    };
+
+    mediaRecorder.start(300);
   }
 
-  function endTalk(btn) {
-    localStream.getAudioTracks().forEach(t => t.enabled = false);
-    if (currentCall) {
-      currentCall.close();
-      currentCall = null;
+  function stopTalking(cardEl) {
+    if (!isTalking) return;
+    isTalking = false;
+    currentTargetId = null;
+    currentTargetName = null;
+
+    if (cardEl) cardEl.classList.remove('talking');
+    setBanner('Segure um aparelho para falar', '');
+
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch {}
     }
-    btn.classList.remove('talking');
-    setBanner('Segure um dispositivo para falar', '');
+    mediaRecorder = null;
   }
 
-  function setBanner(text, cls) {
-    const b = document.getElementById('banner');
-    b.textContent = text;
-    b.className = cls;
+  async function handleAudioMessage(raw) {
+    let data;
+    try { data = JSON.parse(raw); } catch { return; }
+    if (!data || data.fromId === myClientId) return;
+    if (data.toId && data.toId !== '*' && data.toId !== myClientId) return;
+    if (!data.audioBase64 || !audioCtx) return;
+
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+
+    const senderName = data.fromName || 'Alguém';
+    highlightPeer(data.fromId, true);
+    setBanner(`🔊 ${senderName} falando...`, 'receiving');
+
+    clearTimeout(receiveResetTimer);
+    receiveResetTimer = setTimeout(() => {
+      highlightPeer(data.fromId, false);
+      if (!isTalking) {
+        setBanner('Segure um aparelho para falar', '');
+      }
+    }, 900);
+
+    try {
+      const binaryStr = atob(data.audioBase64);
+      const len = binaryStr.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
+      const arrayBuf = bytes.buffer;
+      const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+      const src = audioCtx.createBufferSource();
+      src.buffer = decoded;
+      src.connect(audioCtx.destination);
+      src.start();
+    } catch {
+      // Ignora trecho incompleto caso o decodificador exija cabeçalho de stream
+    }
   }
 
-  function highlightDevice(id, cls, active) {
-    const el = document.getElementById(`btn-${id}`);
+  function highlightPeer(peerId, active) {
+    const el = document.getElementById('peer-' + peerId);
     if (!el) return;
-    if (active) el.classList.add(cls);
-    else el.classList.remove(cls);
+    el.classList.toggle('receiving', active);
+  }
+
+  function setBanner(text, mode) {
+    const banner = document.getElementById('banner');
+    banner.textContent = text;
+    banner.className = mode || '';
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 </script>
 </body>
