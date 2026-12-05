@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Rádio PTT Direto</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --accent: #22c55e;
+      --talking: #ef4444;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      padding: 16px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--card);
+      padding: 12px 16px;
+      border-radius: 14px;
+      margin-bottom: 16px;
+    }
+    .status { font-size: 13px; color: var(--accent); font-weight: 600; }
+    .status.offline { color: #f59e0b; }
+    .btn-small {
+      background: #334155;
+      color: var(--text);
+      border: none;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    #setup {
+      background: var(--card);
+      padding: 20px;
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    input {
+      padding: 14px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+      font-size: 16px;
+    }
+    .primary-btn {
+      background: var(--accent);
+      color: #052e16;
+      font-weight: 800;
+      border: none;
+      padding: 16px;
+      border-radius: 12px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 14px;
+      flex: 1;
+    }
+    .device-btn {
+      background: var(--card);
+      border: 2px solid #334155;
+      border-radius: 20px;
+      padding: 24px 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: var(--text);
+      font-size: 17px;
+      font-weight: 700;
+      touch-action: none;
+      transition: transform 0.08s, background 0.15s, border-color 0.15s;
+    }
+    .device-btn:active, .device-btn.talking {
+      background: var(--talking);
+      border-color: #fca5a5;
+      transform: scale(0.96);
+    }
+    .device-btn.receiving {
+      background: #14532d;
+      border-color: var(--accent);
+    }
+    .icon { font-size: 38px; }
+    .hint { font-size: 12px; color: var(--muted); font-weight: 400; }
+    .hidden { display: none !important; }
+    #banner {
+      text-align: center;
+      padding: 10px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-weight: 700;
+      background: #1e293b;
+      color: var(--muted);
+    }
+    #banner.active { background: var(--talking); color: #fff; }
+    #banner.incoming { background: var(--accent); color: #052e16; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div>
+      <div id="myNameDisplay" style="font-weight:700;">Rádio PTT</div>
+      <div id="connStatus" class="status offline">Desconectado</div>
+    </div>
+    <button id="resetBtn" class="btn-small hidden" onclick="resetProfile()">Trocar Nome</button>
+  </header>
+
+  <div id="setup">
+    <label style="font-weight:700;">Nome deste aparelho:</label>
+    <input id="nameInput" placeholder="Ex: Balcão, Casa, Wael..." maxlength="18" />
+    <label style="font-weight:700;">Código do grupo (igual em todos):</label>
+    <input id="roomInput" placeholder="Ex: equipe123" value="grupo-ptt-01" maxlength="20" />
+    <button class="primary-btn" onclick="startRadio()">ATIVAR RÁDIO</button>
+  </div>
+
+  <div id="radioArea" class="hidden">
+    <div id="banner">Segure um dispositivo para falar</div>
+    <div id="devicesGrid" class="grid"></div>
+  </div>
+
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
+<script>
+  const MAX_SLOTS = 8; // Verifica até 8 aparelhos simultâneos no mesmo grupo
+  let peer = null;
+  let localStream = null;
+  let currentCall = null;
+  let myName = localStorage.getItem('ptt_name') || '';
+  let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
+  let mySlot = null;
+  const knownPeers = new Map();
+
+  if (myName) {
+    document.getElementById('nameInput').value = myName;
+    document.getElementById('roomInput').value = roomCode;
+  }
+
+  function resetProfile() {
+    localStorage.removeItem('ptt_name');
+    location.reload();
+  }
+
+  async function startRadio() {
+    myName = document.getElementById('nameInput').value.trim();
+    roomCode = document.getElementById('roomInput').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+    if (!myName || !roomCode) return alert('Preencha o nome e o código do grupo.');
+
+    localStorage.setItem('ptt_name', myName);
+    localStorage.setItem('ptt_room', roomCode);
+
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      // Começa com microfone mudo até apertar o botão
+      localStream.getAudioTracks().forEach(t => t.enabled = false);
+    } catch (err) {
+      return alert('Permita o acesso ao microfone e abra via HTTPS.');
+    }
+
+    document.getElementById('setup').classList.add('hidden');
+    document.getElementById('radioArea').classList.remove('hidden');
+    document.getElementById('resetBtn').classList.remove('hidden');
+    document.getElementById('myNameDisplay').textContent = `Você: ${myName}`;
+
+    // Desbloqueia áudio no celular após o toque inicial
+    const audioEl = document.getElementById('remoteAudio');
+    audioEl.play().catch(() => {});
+
+    claimSlot(1);
+  }
+
+  function claimSlot(slot) {
+    if (slot > MAX_SLOTS) {
+      document.getElementById('connStatus').textContent = 'Grupo lotado (máx 8)';
+      return;
+    }
+    const id = `${roomCode}-slot-${slot}`;
+    const tempPeer = new Peer(id);
+
+    tempPeer.on('open', () => {
+      peer = tempPeer;
+      mySlot = slot;
+      const st = document.getElementById('connStatus');
+      st.textContent = `Online • Grupo: ${roomCode}`;
+      st.classList.remove('offline');
+      setupPeerListeners();
+      discoverPeers();
+      setInterval(discoverPeers, 5000);
+    });
+
+    tempPeer.on('error', (err) => {
+      if (err.type === 'unavailable-id') {
+        tempPeer.destroy();
+        claimSlot(slot + 1);
+      } else {
+        console.error(err);
+      }
+    });
+  }
+
+  function setupPeerListeners() {
+    // Recebe conexão de dados para descoberta de nome
+    peer.on('connection', (conn) => {
+      conn.on('open', () => {
+        conn.send({ type: 'hello', name: myName, id: peer.id });
+      });
+      conn.on('data', (data) => {
+        if (data && data.type === 'hello') {
+          registerPeer(data.id, data.name);
+        }
+      });
+    });
+
+    // Recebe áudio ao vivo automaticamente sem precisar atender
+    peer.on('call', (call) => {
+      call.answer();
+      const callerName = knownPeers.get(call.peer) || 'Alguém';
+      setBanner(`🔊 ${callerName} falando...`, 'incoming');
+      highlightDevice(call.peer, 'receiving', true);
+
+      call.on('stream', (remoteStream) => {
+        const audioEl = document.getElementById('remoteAudio');
+        audioEl.srcObject = remoteStream;
+        audioEl.play().catch(() => {});
+      });
+
+      call.on('close', () => {
+        setBanner('Segure um dispositivo para falar', '');
+        highlightDevice(call.peer, 'receiving', false);
+      });
+    });
+  }
+
+  function discoverPeers() {
+    for (let i = 1; i <= MAX_SLOTS; i++) {
+      if (i === mySlot) continue;
+      const targetId = `${roomCode}-slot-${i}`;
+      const conn = peer.connect(targetId, { reliable: true });
+      conn.on('open', () => {
+        conn.send({ type: 'hello', name: myName, id: peer.id });
+      });
+      conn.on('data', (data) => {
+        if (data && data.type === 'hello') {
+          registerPeer(data.id, data.name);
+        }
+      });
+    }
+  }
+
+  function registerPeer(id, name) {
+    if (knownPeers.get(id) === name) return;
+    knownPeers.set(id, name);
+    renderDevices();
+  }
+
+  function renderDevices() {
+    const grid = document.getElementById('devicesGrid');
+    grid.innerHTML = '';
+
+    if (knownPeers.size === 0) {
+      grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:#94a3b8;padding:30px;">
+        Aguardando outros celulares entrarem no grupo <b>${roomCode}</b>...
+      </div>`;
+      return;
+    }
+
+    knownPeers.forEach((name, id) => {
+      const btn = document.createElement('button');
+      btn.className = 'device-btn';
+      btn.id = `btn-${id}`;
+      btn.innerHTML = `
+        <span class="icon">📱</span>
+        <span>${name}</span>
+        <span class="hint">Segure p/ falar</span>
+      `;
+
+      const startTalk = (e) => {
+        e.preventDefault();
+        talkTo(id, name, btn);
+      };
+      const stopTalk = (e) => {
+        e.preventDefault();
+        endTalk(btn);
+      };
+
+      btn.addEventListener('pointerdown', startTalk);
+      btn.addEventListener('pointerup', stopTalk);
+      btn.addEventListener('pointerleave', stopTalk);
+      btn.addEventListener('pointercancel', stopTalk);
+
+      grid.appendChild(btn);
+    });
+  }
+
+  function talkTo(targetId, targetName, btn) {
+    if (currentCall) return;
+    localStream.getAudioTracks().forEach(t => t.enabled = true);
+    currentCall = peer.call(targetId, localStream);
+    btn.classList.add('talking');
+    setBanner(`🎙️ Falando com ${targetName}...`, 'active');
+    if (navigator.vibrate) navigator.vibrate(40);
+  }
+
+  function endTalk(btn) {
+    localStream.getAudioTracks().forEach(t => t.enabled = false);
+    if (currentCall) {
+      currentCall.close();
+      currentCall = null;
+    }
+    btn.classList.remove('talking');
+    setBanner('Segure um dispositivo para falar', '');
+  }
+
+  function setBanner(text, cls) {
+    const b = document.getElementById('banner');
+    b.textContent = text;
+    b.className = cls;
+  }
+
+  function highlightDevice(id, cls, active) {
+    const el = document.getElementById(`btn-${id}`);
+    if (!el) return;
+    if (active) el.classList.add(cls);
+    else el.classList.remove(cls);
+  }
+</script>
+</body>
+</html>
