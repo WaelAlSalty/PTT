@@ -135,7 +135,7 @@
       <div id="connStatus" class="status offline">Desconectado</div>
     </div>
     <div class="header-actions">
-      <button id="refreshBtn" class="btn-small hidden" onclick="refreshPeersList()">Atualizar Lista</button>
+      <button id="refreshBtn" class="btn-small hidden" onclick="refreshPeersList()">Atualizar</button>
       <button id="resetBtn" class="btn-small hidden" onclick="resetProfile()">Trocar Nome</button>
     </div>
   </header>
@@ -235,7 +235,7 @@
 
   function claimSlot(slot) {
     if (slot > MAX_SLOTS) {
-      document.getElementById('connStatus').textContent = 'Grupo lotado (máx 8)';
+      document.getElementById('connStatus').textContent = 'Grupo lotado';
       return;
     }
     const id = `${roomCode}-slot-${slot}`;
@@ -245,12 +245,12 @@
       peer = tempPeer;
       mySlot = slot;
       const st = document.getElementById('connStatus');
-      st.textContent = `Online • Grupo: ${roomCode} (Slot ${slot})`;
+      st.textContent = `Online • Grupo: ${roomCode}`;
       st.classList.remove('offline');
       setupPeerListeners();
       discoverPeers();
       clearInterval(discoverInterval);
-      discoverInterval = setInterval(discoverPeers, 8000);
+      discoverInterval = setInterval(discoverPeers, 5000);
       renderDevices();
     });
 
@@ -259,7 +259,7 @@
         tempPeer.destroy();
         claimSlot(slot + 1);
       } else if (err.type === 'peer-unavailable') {
-        // Slot livre; ignorado para não poluir o console
+        // Slot vazio; ignorado
       } else {
         console.warn('Peer warning:', err.type);
       }
@@ -352,7 +352,7 @@
       const conn = peer.connect(targetId, { reliable: true });
       bindDataConnection(conn);
 
-      setTimeout(() => pendingConns.delete(targetId), 9000);
+      setTimeout(() => pendingConns.delete(targetId), 7500);
     }
   }
 
