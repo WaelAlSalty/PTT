@@ -185,6 +185,7 @@
   let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
   let mySlot = null;
   let discoverInterval = null;
+  let isActiveSession = false;
 
   // Map<peerId, { name: string, conn: DataConnection }>
   const activePeers = new Map();
@@ -195,15 +196,59 @@
     document.getElementById('roomInput').value = roomCode;
   }
 
+  function setStatus(text, offline = false) {
+    const st = document.getElementById('connStatus');
+    st.textContent = text;
+    st.classList.toggle('offline', offline);
+  }
+
   function resetProfile() {
     localStorage.removeItem('ptt_name');
+    cleanupPeer();
     location.reload();
+  }
+
+  function cleanupPeer() {
+    clearInterval(discoverInterval);
+    discoverInterval = null;
+    if (currentCall) {
+      try { currentCall.close(); } catch {}
+      currentCall = null;
+    }
+    activePeers.forEach((entry) => {
+      try { entry.conn.close(); } catch {}
+    });
+    activePeers.clear();
+    pendingConns.clear();
+    if (peer) {
+      try { peer.destroy(); } catch {}
+      peer = null;
+    }
+    mySlot = null;
   }
 
   function refreshPeersList() {
     pendingConns.clear();
+    if (peer && !peer.destroyed && peer.disconnected) {
+      setStatus('Reconectando...', true);
+      peer.reconnect();
+    }
     discoverPeers();
     renderDevices();
+  }
+
+  async function ensureMicrophone() {
+    if (localStream && localStream.getAudioTracks().some(t => t.readyState === 'live')) {
+      return true;
+    }
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      localStream.getAudioTracks().forEach(t => t.enabled = false);
+      return true;
+    } catch (err) {
+      alert('Permita o acesso ao microfone e abra via HTTPS.');
+      return false;
+    }
   }
 
   async function startRadio() {
@@ -214,28 +259,28 @@
     localStorage.setItem('ptt_name', myName);
     localStorage.setItem('ptt_room', roomCode);
 
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      localStream.getAudioTracks().forEach(t => t.enabled = false);
-    } catch (err) {
-      return alert('Permita o acesso ao microfone e abra via HTTPS.');
-    }
+    const ok = await ensureMicrophone();
+    if (!ok) return;
 
+    isActiveSession = true;
     document.getElementById('setup').classList.add('hidden');
     document.getElementById('radioArea').classList.remove('hidden');
     document.getElementById('refreshBtn').classList.remove('hidden');
     document.getElementById('resetBtn').classList.remove('hidden');
     document.getElementById('myNameDisplay').textContent = `Você: ${myName}`;
+    setStatus('Conectando...', true);
 
     const audioEl = document.getElementById('remoteAudio');
     audioEl.play().catch(() => {});
 
+    cleanupPeer();
     claimSlot(1);
   }
 
   function claimSlot(slot) {
+    if (!isActiveSession) return;
     if (slot > MAX_SLOTS) {
-      document.getElementById('connStatus').textContent = 'Grupo lotado';
+      setStatus('Grupo lotado', true);
       return;
     }
     const id = `${roomCode}-slot-${slot}`;
@@ -244,9 +289,7 @@
     tempPeer.on('open', () => {
       peer = tempPeer;
       mySlot = slot;
-      const st = document.getElementById('connStatus');
-      st.textContent = `Online • Grupo: ${roomCode}`;
-      st.classList.remove('offline');
+      setStatus(`Online • Grupo: ${roomCode}`, false);
       setupPeerListeners();
       discoverPeers();
       clearInterval(discoverInterval);
@@ -254,12 +297,20 @@
       renderDevices();
     });
 
+    tempPeer.on('disconnected', () => {
+      if (!isActiveSession) return;
+      setStatus('Reconectando...', true);
+      try {
+        if (!tempPeer.destroyed) tempPeer.reconnect();
+      } catch {}
+    });
+
     tempPeer.on('error', (err) => {
       if (err.type === 'unavailable-id') {
         tempPeer.destroy();
         claimSlot(slot + 1);
       } else if (err.type === 'peer-unavailable') {
-        // Slot vazio; ignorado
+        // Slot livre; ignorado
       } else {
         console.warn('Peer warning:', err.type);
       }
@@ -273,13 +324,15 @@
         pendingConns.delete(conn.peer);
         try { conn.close(); } catch {}
       }
-    }, 7000);
+    }, 8000);
 
     conn.on('open', () => {
       opened = true;
       clearTimeout(openTimeout);
       pendingConns.delete(conn.peer);
-      conn.send({ type: 'hello', name: myName, id: peer.id });
+      if (peer && !peer.destroyed) {
+        conn.send({ type: 'hello', name: myName, id: peer.id });
+      }
     });
 
     conn.on('data', (data) => {
@@ -290,7 +343,7 @@
           activePeers.set(data.id, { name: data.name, conn });
           renderDevices();
         }
-        if (data.type === 'hello' && conn.open) {
+        if (data.type === 'hello' && conn.open && peer && !peer.destroyed) {
           conn.send({ type: 'hello-ack', name: myName, id: peer.id });
         }
       }
@@ -342,7 +395,11 @@
   }
 
   function discoverPeers() {
-    if (!peer || peer.disconnected || peer.destroyed) return;
+    if (!peer || peer.destroyed) return;
+    if (peer.disconnected) {
+      try { peer.reconnect(); } catch {}
+      return;
+    }
     for (let i = 1; i <= MAX_SLOTS; i++) {
       if (i === mySlot) continue;
       const targetId = `${roomCode}-slot-${i}`;
@@ -352,7 +409,7 @@
       const conn = peer.connect(targetId, { reliable: true });
       bindDataConnection(conn);
 
-      setTimeout(() => pendingConns.delete(targetId), 7500);
+      setTimeout(() => pendingConns.delete(targetId), 8500);
     }
   }
 
@@ -396,7 +453,7 @@
   }
 
   function talkTo(targetId, targetName, btn) {
-    if (currentCall) return;
+    if (currentCall || !localStream) return;
     localStream.getAudioTracks().forEach(t => t.enabled = true);
     currentCall = peer.call(targetId, localStream);
     btn.classList.add('talking');
@@ -405,9 +462,11 @@
   }
 
   function endTalk(btn) {
-    localStream.getAudioTracks().forEach(t => t.enabled = false);
+    if (localStream) {
+      localStream.getAudioTracks().forEach(t => t.enabled = false);
+    }
     if (currentCall) {
-      currentCall.close();
+      try { currentCall.close(); } catch {}
       currentCall = null;
     }
     btn.classList.remove('talking');
@@ -426,6 +485,33 @@
     if (active) el.classList.add(cls);
     else el.classList.remove(cls);
   }
+
+  document.addEventListener('visibilitychange', async () => {
+    if (!isActiveSession) return;
+    if (document.visibilityState === 'visible') {
+      await ensureMicrophone();
+      const audioEl = document.getElementById('remoteAudio');
+      audioEl.play().catch(() => {});
+
+      if (!peer || peer.destroyed) {
+        claimSlot(1);
+      } else {
+        if (peer.disconnected) {
+          setStatus('Reconectando...', true);
+          try { peer.reconnect(); } catch {}
+        } else {
+          setStatus(`Online • Grupo: ${roomCode}`, false);
+        }
+        pendingConns.clear();
+        discoverPeers();
+      }
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (!isActiveSession) return;
+    cleanupPeer();
+  });
 </script>
 </body>
 </html>
