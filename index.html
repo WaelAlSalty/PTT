@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Rádio PTT Direto</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <title>Rádio PTT Global (MQTT)</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <style>
     :root {
       --bg: #0f172a;
@@ -135,7 +135,7 @@
       <div id="connStatus" class="status offline">Desconectado</div>
     </div>
     <div class="header-actions">
-      <button id="refreshBtn" class="btn-small hidden" onclick="refreshPeersList()">Atualizar</button>
+      <button id="refreshBtn" class="btn-small hidden" onclick="announcePresence()">Atualizar</button>
       <button id="resetBtn" class="btn-small hidden" onclick="resetProfile()">Trocar Nome</button>
     </div>
   </header>
@@ -153,43 +153,29 @@
     <div id="devicesGrid" class="grid"></div>
   </div>
 
-  <audio id="remoteAudio" autoplay playsinline></audio>
-
 <script>
-  const MAX_SLOTS = 8;
-  const PEER_CONFIG = {
-    config: {
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        {
-          urls: 'turn:openrelay.metered.ca:80',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        },
-        {
-          urls: 'turn:openrelay.metered.ca:443',
-          username: 'openrelayproject',
-          credential: 'openrelayproject'
-        }
-      ],
-      iceTransportPolicy: 'all'
-    }
-  };
+  const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+  const STALE_MS = 25000;
 
-  let peer = null;
-  let localStream = null;
-  let currentCall = null;
+  let client = null;
+  let audioStream = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let isTalking = false;
+  let activeTargetId = null;
+  let myId = localStorage.getItem('ptt_mqtt_id') || ('dev_' + Math.random().toString(36).slice(2, 10));
+  localStorage.setItem('ptt_mqtt_id', myId);
+
   let myName = localStorage.getItem('ptt_name') || '';
   let roomCode = localStorage.getItem('ptt_room') || 'grupo-ptt-01';
-  let mySlot = null;
-  let discoverInterval = null;
+  let presenceTimer = null;
+  let cleanupTimer = null;
   let isActiveSession = false;
 
-  // Map<peerId, { name: string, conn: DataConnection }>
-  const activePeers = new Map();
-  const pendingConns = new Set();
+  // Map<peerId, { name: string, lastSeen: number }>
+  const peers = new Map();
+  const audioQueue = [];
+  let isPlayingAudio = false;
 
   if (myName) {
     document.getElementById('nameInput').value = myName;
@@ -202,50 +188,39 @@
     st.classList.toggle('offline', offline);
   }
 
+  function topicBase() {
+    return `ptt-global/v1/${roomCode}`;
+  }
+
   function resetProfile() {
     localStorage.removeItem('ptt_name');
-    cleanupPeer();
+    cleanupAll();
     location.reload();
   }
 
-  function cleanupPeer() {
-    clearInterval(discoverInterval);
-    discoverInterval = null;
-    if (currentCall) {
-      try { currentCall.close(); } catch {}
-      currentCall = null;
+  function cleanupAll() {
+    clearInterval(presenceTimer);
+    clearInterval(cleanupTimer);
+    presenceTimer = null;
+    cleanupTimer = null;
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch {}
     }
-    activePeers.forEach((entry) => {
-      try { entry.conn.close(); } catch {}
-    });
-    activePeers.clear();
-    pendingConns.clear();
-    if (peer) {
-      try { peer.destroy(); } catch {}
-      peer = null;
+    if (client) {
+      try { client.end(true); } catch {}
+      client = null;
     }
-    mySlot = null;
+    peers.clear();
   }
 
-  function refreshPeersList() {
-    pendingConns.clear();
-    if (peer && !peer.destroyed && peer.disconnected) {
-      setStatus('Reconectando...', true);
-      peer.reconnect();
-    }
-    discoverPeers();
-    renderDevices();
-  }
-
-  async function ensureMicrophone() {
-    if (localStream && localStream.getAudioTracks().some(t => t.readyState === 'live')) {
+  async function ensureMic() {
+    if (audioStream && audioStream.getAudioTracks().some(t => t.readyState === 'live')) {
       return true;
     }
     try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      localStream.getAudioTracks().forEach(t => t.enabled = false);
+      audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       return true;
-    } catch (err) {
+    } catch {
       alert('Permita o acesso ao microfone e abra via HTTPS.');
       return false;
     }
@@ -259,7 +234,7 @@
     localStorage.setItem('ptt_name', myName);
     localStorage.setItem('ptt_room', roomCode);
 
-    const ok = await ensureMicrophone();
+    const ok = await ensureMic();
     if (!ok) return;
 
     isActiveSession = true;
@@ -270,161 +245,117 @@
     document.getElementById('myNameDisplay').textContent = `Você: ${myName}`;
     setStatus('Conectando...', true);
 
-    const audioEl = document.getElementById('remoteAudio');
-    audioEl.play().catch(() => {});
-
-    cleanupPeer();
-    claimSlot(1);
+    connectMqtt();
   }
 
-  function claimSlot(slot) {
-    if (!isActiveSession) return;
-    if (slot > MAX_SLOTS) {
-      setStatus('Grupo lotado', true);
-      return;
-    }
-    const id = `${roomCode}-slot-${slot}`;
-    const tempPeer = new Peer(id, PEER_CONFIG);
+  function connectMqtt() {
+    cleanupAll();
+    const base = topicBase();
 
-    tempPeer.on('open', () => {
-      peer = tempPeer;
-      mySlot = slot;
+    client = mqtt.connect(BROKER_URL, {
+      clientId: `${myId}_${Math.random().toString(16).slice(2, 6)}`,
+      clean: true,
+      reconnectPeriod: 2000,
+      connectTimeout: 8000
+    });
+
+    client.on('connect', () => {
       setStatus(`Online • Grupo: ${roomCode}`, false);
-      setupPeerListeners();
-      discoverPeers();
-      clearInterval(discoverInterval);
-      discoverInterval = setInterval(discoverPeers, 5000);
+      client.subscribe(`${base}/presence`, { qos: 0 });
+      client.subscribe(`${base}/audio`, { qos: 0 });
+      announcePresence();
+
+      clearInterval(presenceTimer);
+      presenceTimer = setInterval(announcePresence, 8000);
+
+      clearInterval(cleanupTimer);
+      cleanupTimer = setInterval(pruneStalePeers, 6000);
       renderDevices();
     });
 
-    tempPeer.on('disconnected', () => {
-      if (!isActiveSession) return;
+    client.on('reconnect', () => {
       setStatus('Reconectando...', true);
+    });
+
+    client.on('offline', () => {
+      setStatus('Sem conexão', true);
+    });
+
+    client.on('error', () => {
+      setStatus('Erro de rede', true);
+    });
+
+    client.on('message', (topic, payload) => {
       try {
-        if (!tempPeer.destroyed) tempPeer.reconnect();
+        const msg = JSON.parse(payload.toString());
+        if (!msg || msg.fromId === myId) return;
+
+        if (topic.endsWith('/presence')) {
+          if (msg.type === 'bye') {
+            if (peers.delete(msg.fromId)) renderDevices();
+            return;
+          }
+          const prev = peers.get(msg.fromId);
+          peers.set(msg.fromId, { name: msg.fromName || 'Aparelho', lastSeen: Date.now() });
+          if (!prev || prev.name !== msg.fromName) {
+            renderDevices();
+          }
+          if (msg.type === 'announce') {
+            publishJson(`${base}/presence`, {
+              type: 'pong',
+              fromId: myId,
+              fromName: myName
+            });
+          }
+        } else if (topic.endsWith('/audio')) {
+          if (msg.toId && msg.toId !== 'ALL' && msg.toId !== myId) return;
+          if (!msg.audioBase64) return;
+          peers.set(msg.fromId, { name: msg.fromName || 'Aparelho', lastSeen: Date.now() });
+          renderDevices();
+          enqueueAudio(msg.fromId, msg.fromName || 'Alguém', msg.audioBase64, msg.mimeType || 'audio/webm');
+        }
       } catch {}
     });
+  }
 
-    tempPeer.on('error', (err) => {
-      if (err.type === 'unavailable-id') {
-        tempPeer.destroy();
-        claimSlot(slot + 1);
-      } else if (err.type === 'peer-unavailable') {
-        // Slot livre; ignorado
-      } else {
-        console.warn('Peer warning:', err.type);
-      }
+  function publishJson(topic, obj) {
+    if (!client || !client.connected) return;
+    client.publish(topic, JSON.stringify(obj), { qos: 0 });
+  }
+
+  function announcePresence() {
+    if (!isActiveSession) return;
+    publishJson(`${topicBase()}/presence`, {
+      type: 'announce',
+      fromId: myId,
+      fromName: myName
     });
   }
 
-  function bindDataConnection(conn) {
-    let opened = false;
-    const openTimeout = setTimeout(() => {
-      if (!opened) {
-        pendingConns.delete(conn.peer);
-        try { conn.close(); } catch {}
+  function pruneStalePeers() {
+    const now = Date.now();
+    let changed = false;
+    for (const [id, info] of peers.entries()) {
+      if (now - info.lastSeen > STALE_MS) {
+        peers.delete(id);
+        changed = true;
       }
-    }, 8000);
-
-    conn.on('open', () => {
-      opened = true;
-      clearTimeout(openTimeout);
-      pendingConns.delete(conn.peer);
-      if (peer && !peer.destroyed) {
-        conn.send({ type: 'hello', name: myName, id: peer.id });
-      }
-    });
-
-    conn.on('data', (data) => {
-      if (!data) return;
-      if (data.type === 'hello' || data.type === 'hello-ack') {
-        const existing = activePeers.get(data.id);
-        if (!existing || existing.name !== data.name) {
-          activePeers.set(data.id, { name: data.name, conn });
-          renderDevices();
-        }
-        if (data.type === 'hello' && conn.open && peer && !peer.destroyed) {
-          conn.send({ type: 'hello-ack', name: myName, id: peer.id });
-        }
-      }
-    });
-
-    conn.on('close', () => {
-      clearTimeout(openTimeout);
-      pendingConns.delete(conn.peer);
-      if (activePeers.delete(conn.peer)) {
-        renderDevices();
-      }
-    });
-
-    conn.on('error', () => {
-      clearTimeout(openTimeout);
-      pendingConns.delete(conn.peer);
-      try { conn.close(); } catch {}
-    });
-  }
-
-  function setupPeerListeners() {
-    peer.on('connection', (conn) => {
-      bindDataConnection(conn);
-    });
-
-    peer.on('call', (call) => {
-      call.answer();
-      const callerInfo = activePeers.get(call.peer);
-      const callerName = callerInfo ? callerInfo.name : 'Alguém';
-      setBanner(`🔊 ${callerName} falando...`, 'incoming');
-      highlightDevice(call.peer, 'receiving', true);
-
-      call.on('stream', (remoteStream) => {
-        const audioEl = document.getElementById('remoteAudio');
-        audioEl.srcObject = remoteStream;
-        audioEl.play().catch(() => {});
-      });
-
-      call.on('close', () => {
-        setBanner('Segure um dispositivo para falar', '');
-        highlightDevice(call.peer, 'receiving', false);
-      });
-
-      call.on('error', () => {
-        setBanner('Segure um dispositivo para falar', '');
-        highlightDevice(call.peer, 'receiving', false);
-      });
-    });
-  }
-
-  function discoverPeers() {
-    if (!peer || peer.destroyed) return;
-    if (peer.disconnected) {
-      try { peer.reconnect(); } catch {}
-      return;
     }
-    for (let i = 1; i <= MAX_SLOTS; i++) {
-      if (i === mySlot) continue;
-      const targetId = `${roomCode}-slot-${i}`;
-      if (activePeers.has(targetId) || pendingConns.has(targetId)) continue;
-
-      pendingConns.add(targetId);
-      const conn = peer.connect(targetId, { reliable: true });
-      bindDataConnection(conn);
-
-      setTimeout(() => pendingConns.delete(targetId), 8500);
-    }
+    if (changed) renderDevices();
   }
 
   function renderDevices() {
     const grid = document.getElementById('devicesGrid');
     grid.innerHTML = '';
 
-    if (activePeers.size === 0) {
+    if (peers.size === 0) {
       grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:#94a3b8;padding:30px;">
         Aguardando outros aparelhos entrarem no grupo <b>${roomCode}</b>...
       </div>`;
       return;
     }
 
-    activePeers.forEach((info, id) => {
+    peers.forEach((info, id) => {
       const btn = document.createElement('button');
       btn.className = 'device-btn';
       btn.id = `btn-${id}`;
@@ -436,11 +367,11 @@
 
       const startTalk = (e) => {
         e.preventDefault();
-        talkTo(id, info.name, btn);
+        beginRecording(id, info.name, btn);
       };
       const stopTalk = (e) => {
         e.preventDefault();
-        endTalk(btn);
+        stopRecording(btn);
       };
 
       btn.addEventListener('pointerdown', startTalk);
@@ -452,25 +383,103 @@
     });
   }
 
-  function talkTo(targetId, targetName, btn) {
-    if (currentCall || !localStream) return;
-    localStream.getAudioTracks().forEach(t => t.enabled = true);
-    currentCall = peer.call(targetId, localStream);
+  async function beginRecording(targetId, targetName, btn) {
+    if (isTalking) return;
+    const ok = await ensureMic();
+    if (!ok) return;
+
+    isTalking = true;
+    activeTargetId = targetId;
+    recordedChunks = [];
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : (MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '');
+
+    try {
+      mediaRecorder = mimeType
+        ? new MediaRecorder(audioStream, { mimeType })
+        : new MediaRecorder(audioStream);
+    } catch {
+      isTalking = false;
+      return alert('Gravação de áudio não suportada neste navegador.');
+    }
+
+    mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+    };
+
+    mediaRecorder.onstop = () => {
+      const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+      recordedChunks = [];
+      if (blob.size > 200 && client && client.connected) {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const base64 = String(reader.result || '').split(',')[1];
+          if (base64) {
+            publishJson(`${topicBase()}/audio`, {
+              fromId: myId,
+              fromName: myName,
+              toId: activeTargetId,
+              mimeType: blob.type || 'audio/webm',
+              audioBase64: base64
+            });
+          }
+          activeTargetId = null;
+        };
+        reader.readAsDataURL(blob);
+      } else {
+        activeTargetId = null;
+      }
+    };
+
+    mediaRecorder.start();
     btn.classList.add('talking');
-    setBanner(`🎙️ Falando com ${targetName}...`, 'active');
+    setBanner(`🎙️ Falando com ${targetName}... (solte p/ enviar)`, 'active');
     if (navigator.vibrate) navigator.vibrate(40);
   }
 
-  function endTalk(btn) {
-    if (localStream) {
-      localStream.getAudioTracks().forEach(t => t.enabled = false);
-    }
-    if (currentCall) {
-      try { currentCall.close(); } catch {}
-      currentCall = null;
-    }
+  function stopRecording(btn) {
+    if (!isTalking) return;
+    isTalking = false;
     btn.classList.remove('talking');
     setBanner('Segure um dispositivo para falar', '');
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch {}
+    }
+  }
+
+  function enqueueAudio(fromId, fromName, base64, mimeType) {
+    audioQueue.push({ fromId, fromName, base64, mimeType });
+    playNextAudio();
+  }
+
+  function playNextAudio() {
+    if (isPlayingAudio || audioQueue.length === 0) return;
+    const item = audioQueue.shift();
+    isPlayingAudio = true;
+
+    setBanner(`🔊 ${item.fromName} falando...`, 'incoming');
+    highlightDevice(item.fromId, 'receiving', true);
+
+    const binary = atob(item.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: item.mimeType });
+    const url = URL.createObjectURL(blob);
+
+    const audio = new Audio(url);
+    const finish = () => {
+      URL.revokeObjectURL(url);
+      highlightDevice(item.fromId, 'receiving', false);
+      if (!isTalking) setBanner('Segure um dispositivo para falar', '');
+      isPlayingAudio = false;
+      playNextAudio();
+    };
+
+    audio.onended = finish;
+    audio.onerror = finish;
+    audio.play().catch(finish);
   }
 
   function setBanner(text, cls) {
@@ -489,28 +498,23 @@
   document.addEventListener('visibilitychange', async () => {
     if (!isActiveSession) return;
     if (document.visibilityState === 'visible') {
-      await ensureMicrophone();
-      const audioEl = document.getElementById('remoteAudio');
-      audioEl.play().catch(() => {});
-
-      if (!peer || peer.destroyed) {
-        claimSlot(1);
+      await ensureMic();
+      if (!client || client.disconnected) {
+        connectMqtt();
       } else {
-        if (peer.disconnected) {
-          setStatus('Reconectando...', true);
-          try { peer.reconnect(); } catch {}
-        } else {
-          setStatus(`Online • Grupo: ${roomCode}`, false);
-        }
-        pendingConns.clear();
-        discoverPeers();
+        announcePresence();
       }
     }
   });
 
   window.addEventListener('pagehide', () => {
     if (!isActiveSession) return;
-    cleanupPeer();
+    publishJson(`${topicBase()}/presence`, {
+      type: 'bye',
+      fromId: myId,
+      fromName: myName
+    });
+    cleanupAll();
   });
 </script>
 </body>
